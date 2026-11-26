@@ -4,8 +4,13 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.db.models import Q
+from django.db.models.functions import Lower
+from django.db.models.signals import m2m_changed
+from django.dispatch import receiver
 
 from questions.models import AnswerOption, ChoiceQuestion, NumericQuestion
+
+from .map_validation import SLUG_PATTERN, normalize_name, normalize_slug
 
 
 class Game(models.Model):
@@ -76,6 +81,24 @@ class GamePlayer(models.Model):
 
     def __str__(self):
         return f"{self.user} in game {self.game_id}"
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            previous_game_id = (
+                GamePlayer.objects.filter(pk=self.pk)
+                .values_list("game_id", flat=True)
+                .first()
+            )
+            if previous_game_id is not None and previous_game_id != self.game_id:
+                if self.territories.exists() or Capital.objects.filter(player=self).exists():
+                    raise ValidationError(
+                        {"game": ["A player who owns territories cannot change game."]}
+                    )
+        super().save(*args, **kwargs)
+
+    def get_capital(self):
+        """The player's capital, or None when the player has none yet."""
+        return Capital.objects.filter(player=self).select_related("territory").first()
 
 
 class WaitingPlayer(models.Model):
@@ -309,3 +332,164 @@ class RoundAnswer(models.Model):
                 raise ValidationError(
                     {"numeric_value": ["A numeric round expects a numeric value."]}
                 )
+
+class Territory(models.Model):
+    """A territory of one concrete game.
+
+    Every game gets its own records; the same name in two games means two
+    different territories. Neighbours are stored as a symmetric
+    self-referencing many-to-many relation, so A-B and B-A are one link.
+    """
+
+    game = models.ForeignKey(Game, on_delete=models.CASCADE, related_name="territories")
+    name = models.CharField(max_length=100)
+    slug = models.SlugField(max_length=50, allow_unicode=False)
+    neighbors = models.ManyToManyField("self", symmetrical=True, blank=True)
+    owner = models.ForeignKey(
+        GamePlayer,
+        null=True,
+        blank=True,
+        on_delete=models.RESTRICT,
+        related_name="territories",
+    )
+    score = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["game", "slug"]
+        verbose_name_plural = "territories"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["game", "slug"], name="unique_territory_slug_per_game"
+            ),
+            models.UniqueConstraint(
+                Lower("name"), "game", name="unique_territory_name_per_game"
+            ),
+            models.CheckConstraint(
+                condition=Q(score__gte=0), name="territory_score_not_negative"
+            ),
+            models.CheckConstraint(
+                condition=~Q(name="") & ~Q(slug=""),
+                name="territory_name_and_slug_not_empty",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.name} (game {self.game_id})"
+
+    def clean(self):
+        super().clean()
+        self.name = normalize_name(self.name)
+        self.slug = normalize_slug(self.slug)
+        errors = {}
+
+        if not self.name:
+            errors["name"] = ["The name cannot be empty."]
+        if not self.slug:
+            errors["slug"] = ["The slug cannot be empty."]
+        elif not SLUG_PATTERN.match(self.slug):
+            errors["slug"] = ["Use only a-z, 0-9 and single dashes."]
+
+        if self.name and self.game_id:
+            same_name = Territory.objects.filter(
+                game_id=self.game_id, name__iexact=self.name
+            ).exclude(pk=self.pk)
+            if same_name.exists():
+                errors["name"] = ["This game already has a territory with this name."]
+
+        if self.pk is not None:
+            previous = Territory.objects.filter(pk=self.pk).values("game_id").first()
+            if previous and previous["game_id"] != self.game_id:
+                errors["game"] = ["A territory cannot move to another game."]
+
+        if self.owner_id is not None and self.owner.game_id != self.game_id:
+            errors["owner"] = ["The owner must be a player from the same game."]
+
+        if self.pk is not None:
+            capital = Capital.objects.filter(territory_id=self.pk).first()
+            if capital is not None and capital.player_id != self.owner_id:
+                errors["owner"] = ["A capital must stay owned by its player."]
+
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+
+@receiver(m2m_changed, sender=Territory.neighbors.through)
+def check_neighbors(sender, instance, action, reverse, model, pk_set, **kwargs):
+    """Reject self-links and links between territories of different games."""
+    if action != "pre_add" or not pk_set:
+        return
+    if instance.pk in pk_set:
+        raise ValidationError({"neighbors": ["A territory cannot neighbour itself."]})
+    other_games = model.objects.filter(pk__in=pk_set).exclude(game_id=instance.game_id)
+    if other_games.exists():
+        raise ValidationError(
+            {"neighbors": ["Neighbours must belong to the same game."]}
+        )
+
+
+class Capital(models.Model):
+    """The capital of one player. Its game is the game of its territory."""
+
+    MAX_HEALTH = 3
+
+    territory = models.OneToOneField(
+        Territory, on_delete=models.CASCADE, related_name="capital"
+    )
+    player = models.OneToOneField(
+        GamePlayer, on_delete=models.RESTRICT, related_name="capital"
+    )
+    health = models.PositiveSmallIntegerField(default=MAX_HEALTH)
+
+    class Meta:
+        ordering = ["territory__game", "player__player_order"]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(health__gte=0) & Q(health__lte=3),
+                name="capital_health_between_0_and_3",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Capital {self.territory.name} of {self.player.user}"
+
+    @property
+    def game(self):
+        return self.territory.game
+
+    def clean(self):
+        super().clean()
+        errors = {}
+
+        if self.health is not None and not 0 <= self.health <= self.MAX_HEALTH:
+            errors["health"] = [f"Health must be between 0 and {self.MAX_HEALTH}."]
+
+        if self.pk is not None:
+            previous = (
+                Capital.objects.filter(pk=self.pk)
+                .values("territory_id", "player_id")
+                .first()
+            )
+            if previous and (
+                previous["territory_id"] != self.territory_id
+                or previous["player_id"] != self.player_id
+            ):
+                errors["territory"] = [
+                    "The territory and player of a capital cannot be changed."
+                ]
+
+        if self.territory_id and self.player_id:
+            if self.territory.game_id != self.player.game_id:
+                errors["player"] = ["The player and territory must be from one game."]
+            elif self.territory.owner_id != self.player_id:
+                errors["territory"] = ["The capital territory must be owned by the player."]
+
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
