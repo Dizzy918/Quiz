@@ -10,7 +10,7 @@ from django.dispatch import receiver
 
 from questions.models import AnswerOption, ChoiceQuestion, NumericQuestion
 
-from .map_validation import SLUG_PATTERN, normalize_name, normalize_slug
+from .map_validation import SLUG_PATTERN, name_key, normalize_name, normalize_slug
 
 
 class Game(models.Model):
@@ -390,10 +390,12 @@ class Territory(models.Model):
             errors["slug"] = ["Use only a-z, 0-9 and single dashes."]
 
         if self.name and self.game_id:
-            same_name = Territory.objects.filter(
-                game_id=self.game_id, name__iexact=self.name
-            ).exclude(pk=self.pk)
-            if same_name.exists():
+            # Compared in Python: SQLite only lowercases ASCII letters,
+            # so "Средец" and "СРЕДЕЦ" would look different to the database.
+            other_names = Territory.objects.filter(game_id=self.game_id).exclude(
+                pk=self.pk
+            ).values_list("name", flat=True)
+            if name_key(self.name) in {name_key(name) for name in other_names}:
                 errors["name"] = ["This game already has a territory with this name."]
 
         if self.pk is not None:
@@ -411,6 +413,12 @@ class Territory(models.Model):
 
         if errors:
             raise ValidationError(errors)
+
+    def clean_fields(self, exclude=None):
+        # Normalize before the field validators run, so " Skali " is accepted.
+        self.name = normalize_name(self.name)
+        self.slug = normalize_slug(self.slug)
+        super().clean_fields(exclude=exclude)
 
     def save(self, *args, **kwargs):
         self.full_clean()
