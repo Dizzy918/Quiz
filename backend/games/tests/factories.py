@@ -79,3 +79,26 @@ def create_choice_answer(round_, player, option=None, **kwargs):
         selected_option=option or round_.choice_question.options.first(),
         **kwargs,
     )
+
+
+def create_territory(game, slug, name=None, **kwargs):
+    from games.models import Territory
+
+    return Territory.objects.create(game=game, slug=slug, name=name or slug.title(), **kwargs)
+
+
+def build_project_map(game):
+    """Test-only helper: copy the project map into ``game``.
+
+    The real initialization (with capitals and activation) is M05.
+    """
+    from games import map_definition
+    from games.models import Territory
+
+    by_slug = {
+        slug: Territory.objects.create(game=game, slug=slug, name=name)
+        for slug, name in map_definition.TERRITORIES
+    }
+    for a, b in map_definition.ADJACENCIES:
+        by_slug[a].neighbors.add(by_slug[b])
+    return by_slug
